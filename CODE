@@ -1,0 +1,326 @@
+library(WeightIt)
+library(survey)
+library(cobalt)
+library(tidyverse)
+library(tableone)
+library(logistf)
+
+# ------------------------------------------------------------------
+# 0. Data input
+# ------------------------------------------------------------------
+csv_file <- "analysis_rev.csv"
+cat("Input file:", csv_file, "\n")
+
+df_raw <- read.csv(csv_file, stringsAsFactors = FALSE, check.names = FALSE)
+
+df_clean <- df_raw %>%
+  rename(abdominal_approach = `abdominal aprroach`) %>%
+  mutate(
+    DH_factor = factor(DH, levels = c("D", "H")), # Reference = D (da Vinci)
+    DH_num    = ifelse(DH == "H", 1, 0),
+
+    age      = as.numeric(age),
+    sex      = factor(sex, levels = c(0, 1), labels = c("Male", "Female")),
+    ASAPS    = factor(ASAPS, levels = c(1, 2)),
+    cstage   = factor(cstage, levels = c(1, 2, 3, 4)),
+    patho    = factor(patho, levels = c("SCC", "AC")),
+    location = factor(location, levels = c(1, 2, 3), labels = c("Ut", "Mt", "Lt")),
+    preope   = factor(preope, levels = c("ESD", "neo", "upfront")),
+    kakusei  = factor(kakusei, levels = c(2, 3), labels = c("2-field", "3-field")),
+
+    abdominal_approach = factor(abdominal_approach, levels = c("robot", "lap", "open")),
+
+    anyg2_num       = as.numeric(anyg2),
+    anyg3_num       = as.numeric(anyg3),
+    RLNP_num        = as.numeric(RLNP),
+    pneumonia_num   = as.numeric(pneumonia),
+    leakage_num     = as.numeric(leakage),
+    cholothorax_num = as.numeric(cholothorax),
+    reoperation_num = as.numeric(reoperation),
+    death_num       = as.numeric(death),
+
+    R           = factor(R),
+    anyg2       = factor(anyg2),
+    anyg3       = factor(anyg3),
+    RLNP        = factor(RLNP),
+    pneumonia   = factor(pneumonia),
+    leakage     = factor(leakage),
+    cholothorax = factor(cholothorax),
+    reoperation = factor(reoperation),
+    death       = factor(death),
+
+    stay         = as.numeric(stay),
+    thoracictime = as.numeric(thoracictime),
+    opetime      = as.numeric(opetime),
+    bloodloss    = as.numeric(bloodloss),
+
+    cstage_adv = ifelse(as.numeric(as.character(cstage)) >= 3, 1, 0), # Stage III-IV vs I-II
+    loc_ut     = ifelse(location == "Ut", 1, 0)                       # Ut vs Mt/Lt
+  )
+
+# ------------------------------------------------------------------
+# 1. Data checks (stop if any problem is found)
+# ------------------------------------------------------------------
+cat("=== Group sizes ===\n")
+print(table(df_clean$DH_factor))
+
+cat("=== Missing values check ===\n")
+check_vars <- c("DH_factor", "age", "sex", "ASAPS", "cstage", "patho",
+                "location", "preope", "kakusei", "abdominal_approach",
+                "opetime", "thoracictime", "bloodloss", "stay",
+                "anyg2_num", "anyg3_num", "RLNP_num", "pneumonia_num",
+                "leakage_num", "cholothorax_num", "reoperation_num")
+na_count <- colSums(is.na(df_clean[, check_vars]))
+print(na_count)
+if (any(na_count > 0)) stop("Missing or unrecognized values found (see above). Check coding in the CSV.")
+
+stopifnot(!any(duplicated(df_clean$ID)))
+
+# Same patient entered in both groups? (identical age, sex, operative time and blood loss)
+dup_key <- with(df_clean, paste(age, sex, opetime, bloodloss))
+dup_between <- intersect(dup_key[df_clean$DH == "H"], dup_key[df_clean$DH == "D"])
+if (length(dup_between) > 0) {
+  print(df_clean[dup_key %in% dup_between, c("ID", "DH", "age", "sex", "opetime", "bloodloss")])
+  stop("Possible duplicated patients between groups (see above).")
+}
+
+# ------------------------------------------------------------------
+# 2. Entropy balancing (ATE; first moments of 8 prespecified covariates)
+#    Weights are normalized to mean 1 within each group; no trimming.
+# ------------------------------------------------------------------
+W.out <- weightit(
+  DH_factor ~ age + sex + ASAPS + cstage + patho + location + preope + kakusei,
+  data     = df_clean,
+  method   = "ebal",     # Entropy balancing (Hainmueller 2012)
+  estimand = "ATE"       # Target population: entire cohort
+)
+
+cat("\n=== Entropy balancing summary (ESS and weight distribution) ===\n")
+print(summary(W.out))
+
+df_clean$ebal_weight <- W.out$weights
+weight_summary_df <- df_clean %>%
+  group_by(DH_factor) %>%
+  summarise(
+    N       = n(),
+    ESS     = round((sum(ebal_weight)^2) / sum(ebal_weight^2), 2),
+    ESS_pct = round(ESS / N * 100, 1),
+    Min     = round(min(ebal_weight), 3),
+    Q25     = round(quantile(ebal_weight, 0.25), 3),
+    Median  = round(median(ebal_weight), 3),
+    Q75     = round(quantile(ebal_weight, 0.75), 3),
+    Max     = round(max(ebal_weight), 3),
+    Mean    = round(mean(ebal_weight), 3),
+    SD      = round(sd(ebal_weight), 3)
+  )
+write.csv(weight_summary_df, "ESM_Weight_Summary_ESS_rev.csv", row.names = FALSE)
+print(weight_summary_df)
+
+bal_res <- bal.tab(W.out, un = TRUE, m.threshold = 0.1)
+write.csv(bal_res$Balance, "ESM_Balance_SMD_rev.csv")
+
+p_love <- love.plot(
+  W.out, binary = "std", abs = TRUE,
+  thresholds = c(m = 0.1),
+  var.order = "unadjusted",
+  title = "Covariate Balance Before and After Entropy Balancing"
+)
+ggsave("ESM_Fig1_LovePlot_rev.png", plot = p_love, width = 7, height = 5, dpi = 300)
+
+# Propensity score: used only to display covariate overlap
+ps_fit <- glm(DH_factor ~ age + sex + ASAPS + cstage + patho + location + preope + kakusei,
+              data = df_clean, family = binomial())
+df_clean$ps_score <- predict(ps_fit, type = "response")
+
+p_ps <- ggplot(df_clean, aes(x = ps_score, fill = DH_factor)) +
+  geom_density(alpha = 0.45) +
+  labs(title = "Propensity Score Overlap (Unadjusted)",
+       x = "Estimated Propensity Score (Probability of Hinotori)",
+       y = "Density", fill = "Group") +
+  scale_fill_manual(values = c("D" = "#2b8cbe", "H" = "#e34a33"),
+                    labels = c("da Vinci", "Hinotori")) +
+  theme_bw()
+ggsave("ESM_Fig2_PS_Overlap_rev.png", plot = p_ps, width = 6.5, height = 4.5, dpi = 300)
+
+p_wt <- ggplot(df_clean, aes(x = ebal_weight, fill = DH_factor)) +
+  geom_histogram(binwidth = 0.25, boundary = 0, alpha = 0.6, color = "white") +
+  facet_wrap(~ DH_factor, scales = "free_y",
+             labeller = labeller(DH_factor = c("D" = "da Vinci", "H" = "Hinotori"))) +
+  scale_fill_manual(values = c("D" = "#2b8cbe", "H" = "#e34a33")) +
+  labs(title = "Distribution of Entropy Balancing Weights",
+       x = "Weight", y = "Count") +
+  theme_bw() + theme(legend.position = "none")
+ggsave("ESM_Fig3_Weight_Distribution_rev.png", plot = p_wt, width = 7, height = 4, dpi = 300)
+
+design.w <- svydesign(ids = ~1, weights = ~ebal_weight, data = df_clean)
+
+# ------------------------------------------------------------------
+# 3. Table 1
+# ------------------------------------------------------------------
+vars_t1     <- c("age", "sex", "ASAPS", "cstage", "patho", "location", "preope", "kakusei")
+cat_vars_t1 <- c("sex", "ASAPS", "cstage", "patho", "location", "preope", "kakusei")
+
+tab1_unadj <- CreateTableOne(vars = vars_t1, strata = "DH_factor",
+                             data = df_clean, factorVars = cat_vars_t1, test = TRUE)
+t1_unadj_mat <- print(tab1_unadj, smd = TRUE, showAllLevels = TRUE, printToggle = FALSE)
+t1_unadj_mat["age (mean (SD))", "p"] <- sprintf("%.3f", t.test(age ~ DH_factor, data = df_clean, var.equal = TRUE)$p.value)
+write.csv(t1_unadj_mat, "Table1_Unadjusted_rev.csv")
+
+# Weighted: SMD only (hypothesis tests after balancing are not informative)
+tab1_wt <- svyCreateTableOne(vars = vars_t1, strata = "DH_factor",
+                             data = design.w, factorVars = cat_vars_t1, test = FALSE)
+t1_wt_mat <- print(tab1_wt, smd = TRUE, showAllLevels = TRUE, printToggle = FALSE)
+write.csv(t1_wt_mat, "Table1_Weighted_ebal_rev.csv")
+
+# ------------------------------------------------------------------
+# 4. Table 2 and Supplementary Table 1
+# ------------------------------------------------------------------
+vars_t2     <- c("abdominal_approach",
+                 "opetime", "thoracictime", "bloodloss", "R", "anyg2", "anyg3",
+                 "RLNP", "pneumonia", "leakage", "cholothorax", "reoperation", "death", "stay")
+cat_vars_t2 <- c("abdominal_approach",
+                 "R", "anyg2", "anyg3", "RLNP", "pneumonia", "leakage",
+                 "cholothorax", "reoperation", "death")
+
+tab2_unadj <- CreateTableOne(vars = vars_t2, strata = "DH_factor",
+                             data = df_clean, factorVars = cat_vars_t2, test = TRUE)
+t2_unadj_mat <- print(tab2_unadj, smd = TRUE, showAllLevels = TRUE, printToggle = FALSE)
+for (cv in c("opetime", "thoracictime", "bloodloss", "stay")) {
+  rname <- paste0(cv, " (mean (SD))")
+  if (rname %in% rownames(t2_unadj_mat)) {
+    t2_unadj_mat[rname, "p"] <- sprintf("%.3f", t.test(as.formula(paste(cv, "~ DH_factor")), data = df_clean, var.equal = TRUE)$p.value)
+  }
+}
+write.csv(t2_unadj_mat, "Table2_Unadjusted_rev.csv")
+
+t2_proc_list <- list()
+for (proc_var in c("abdominal_approach")) {
+  m_proc <- svyby(as.formula(paste0("~", proc_var)), ~DH_factor, design.w, svymean)
+  lvls <- levels(df_clean[[proc_var]])
+  for (lv in lvls) {
+    cname <- paste0(proc_var, lv)
+    p_D <- m_proc[m_proc$DH_factor == "D", cname] * 100
+    p_H <- m_proc[m_proc$DH_factor == "H", cname] * 100
+    t2_proc_list[[cname]] <- data.frame(
+      Outcome       = paste0(proc_var, ": ", lv),
+      Type          = "Procedure (%)",
+      Weighted_D    = sprintf("%.1f%%", p_D),
+      Weighted_H    = sprintf("%.1f%%", p_H),
+      Effect_Metric = NA,
+      Estimate      = NA,
+      CI_Lower      = NA,
+      CI_Upper      = NA,
+      Robust_P      = NA
+    )
+  }
+}
+
+bin_outcomes  <- c("anyg2_num", "anyg3_num", "RLNP_num", "pneumonia_num",
+                   "leakage_num", "cholothorax_num", "reoperation_num")
+cont_outcomes <- c("opetime", "thoracictime", "bloodloss", "stay")
+
+t2_list <- list()
+
+# Binary outcomes: risk difference from weighted linear probability model,
+# robust (sandwich) variance from the survey design
+for (y in bin_outcomes) {
+  m_by <- svyby(as.formula(paste0("~", y)), ~DH_factor, design.w, svymean)
+  p_D  <- m_by[m_by$DH_factor == "D", y] * 100
+  p_H  <- m_by[m_by$DH_factor == "H", y] * 100
+
+  fit <- svyglm(as.formula(paste0(y, " ~ DH_factor")), design = design.w, family = gaussian())
+  est <- coef(fit)["DH_factorH"] * 100
+  ci  <- confint(fit)["DH_factorH", ] * 100
+  pv  <- summary(fit)$coefficients["DH_factorH", "Pr(>|t|)"]
+
+  t2_list[[y]] <- data.frame(
+    Outcome       = gsub("_num", "", y),
+    Type          = "Binary (%)",
+    Weighted_D    = sprintf("%.1f%%", p_D),
+    Weighted_H    = sprintf("%.1f%%", p_H),
+    Effect_Metric = "Risk Difference (%)",
+    Estimate      = round(est, 1),
+    CI_Lower      = round(ci[1], 1),
+    CI_Upper      = round(ci[2], 1),
+    Robust_P      = round(pv, 3)
+  )
+}
+
+for (y in cont_outcomes) {
+  m_by  <- svyby(as.formula(paste0("~", y)), ~DH_factor, design.w, svymean)
+  v_by  <- svyby(as.formula(paste0("~", y)), ~DH_factor, design.w, svyvar)
+  m_D   <- m_by[m_by$DH_factor == "D", y]
+  sd_D  <- sqrt(v_by[v_by$DH_factor == "D", y])
+  m_H   <- m_by[m_by$DH_factor == "H", y]
+  sd_H  <- sqrt(v_by[v_by$DH_factor == "H", y])
+
+  fit <- svyglm(as.formula(paste0(y, " ~ DH_factor")), design = design.w, family = gaussian())
+  est <- coef(fit)["DH_factorH"]
+  ci  <- confint(fit)["DH_factorH", ]
+  pv  <- summary(fit)$coefficients["DH_factorH", "Pr(>|t|)"]
+
+  t2_list[[y]] <- data.frame(
+    Outcome       = y,
+    Type          = "Continuous (Mean ± SD)",
+    Weighted_D    = sprintf("%.2f (%.2f)", m_D, sd_D),
+    Weighted_H    = sprintf("%.2f (%.2f)", m_H, sd_H),
+    Effect_Metric = "Mean Difference",
+    Estimate      = round(est, 2),
+    CI_Lower      = round(ci[1], 2),
+    CI_Upper      = round(ci[2], 2),
+    Robust_P      = round(pv, 3)
+  )
+}
+
+tab2_robust <- do.call(rbind, c(t2_proc_list, t2_list))
+write.csv(tab2_robust, "Table2_Weighted_Robust_RD_MD_rev.csv", row.names = FALSE)
+cat("\n=== Table 2 ===\n")
+print(tab2_robust, row.names = FALSE)
+
+# ------------------------------------------------------------------
+# 5. Primary endpoint: RLNP in the hinotori group vs prespecified threshold (40%)
+# ------------------------------------------------------------------
+h_rlnp  <- sum(df_clean$RLNP_num[df_clean$DH == "H"])
+h_n     <- sum(df_clean$DH == "H")
+bt      <- binom.test(h_rlnp, h_n)
+primary <- data.frame(
+  Events   = h_rlnp,
+  N        = h_n,
+  Rate_pct = round(100 * h_rlnp / h_n, 1),
+  CI95_low = round(100 * bt$conf.int[1], 1),   # exact (Clopper-Pearson)
+  CI95_up  = round(100 * bt$conf.int[2], 1),
+  Threshold_pct = 40
+)
+write.csv(primary, "Primary_Endpoint_hinotori_RLNP_rev.csv", row.names = FALSE)
+cat("\n=== Primary endpoint (hinotori RLNP) ===\n")
+print(primary)
+
+# ------------------------------------------------------------------
+# 6. Table 3 / Supplementary Table 2: Firth penalized logistic regression
+#    (profile penalized likelihood CIs and p-values, logistf defaults)
+# ------------------------------------------------------------------
+extract_logistf <- function(fit_obj) {
+  data.frame(
+    Variable  = names(fit_obj$coefficients),
+    OR        = round(exp(fit_obj$coefficients), 3),
+    CI_Lower  = round(exp(fit_obj$ci.lower), 3),
+    CI_Upper  = round(exp(fit_obj$ci.upper), 3),
+    P_value   = round(fit_obj$prob, 3),
+    row.names = NULL
+  ) %>% filter(Variable != "(Intercept)")
+}
+
+fit_firth_3 <- logistf(RLNP_num ~ DH_factor + cstage_adv + loc_ut, data = df_clean)
+tab3_main <- extract_logistf(fit_firth_3)
+write.csv(tab3_main, "Table3_Main_Firth_3vars_rev.csv", row.names = FALSE)
+cat("\n=== Table 3 ===\n")
+print(tab3_main)
+
+fit_firth_full <- logistf(
+  RLNP_num ~ DH_factor + age + sex + ASAPS + cstage + patho + location + preope + kakusei,
+  data = df_clean
+)
+tab3_full <- extract_logistf(fit_firth_full)
+write.csv(tab3_full, "ESM_Table_Firth_FullModel_rev.csv", row.names = FALSE)
+cat("\n=== Sensitivity analysis ===\n")
+print(tab3_full)
