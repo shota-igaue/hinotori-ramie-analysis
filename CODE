@@ -5,9 +5,10 @@ library(tidyverse)
 library(tableone)
 library(logistf)
 
-# ------------------------------------------------------------------
-# 0. Data input
-# ------------------------------------------------------------------
+
+
+##### Data input
+
 csv_file <- "analysis_rev.csv"
 cat("Input file:", csv_file, "\n")
 
@@ -58,9 +59,12 @@ df_clean <- df_raw %>%
     loc_ut     = ifelse(location == "Ut", 1, 0)                       # Ut vs Mt/Lt
   )
 
-# ------------------------------------------------------------------
-# 1. Data checks (stop if any problem is found)
-# ------------------------------------------------------------------
+
+
+
+
+##### Data checks (stop if any problem is found)
+
 cat("=== Group sizes ===\n")
 print(table(df_clean$DH_factor))
 
@@ -84,10 +88,12 @@ if (length(dup_between) > 0) {
   stop("Possible duplicated patients between groups (see above).")
 }
 
-# ------------------------------------------------------------------
-# 2. Entropy balancing (ATE; first moments of 8 prespecified covariates)
-#    Weights are normalized to mean 1 within each group; no trimming.
-# ------------------------------------------------------------------
+
+
+
+
+#####  Entropy balancing
+
 W.out <- weightit(
   DH_factor ~ age + sex + ASAPS + cstage + patho + location + preope + kakusei,
   data     = df_clean,
@@ -154,9 +160,12 @@ ggsave("ESM_Fig3_Weight_Distribution_rev.png", plot = p_wt, width = 7, height = 
 
 design.w <- svydesign(ids = ~1, weights = ~ebal_weight, data = df_clean)
 
-# ------------------------------------------------------------------
-# 3. Table 1
-# ------------------------------------------------------------------
+
+
+
+
+#####  Table 1
+
 vars_t1     <- c("age", "sex", "ASAPS", "cstage", "patho", "location", "preope", "kakusei")
 cat_vars_t1 <- c("sex", "ASAPS", "cstage", "patho", "location", "preope", "kakusei")
 
@@ -172,9 +181,13 @@ tab1_wt <- svyCreateTableOne(vars = vars_t1, strata = "DH_factor",
 t1_wt_mat <- print(tab1_wt, smd = TRUE, showAllLevels = TRUE, printToggle = FALSE)
 write.csv(t1_wt_mat, "Table1_Weighted_ebal_rev.csv")
 
-# ------------------------------------------------------------------
-# 4. Table 2 and Supplementary Table 1
-# ------------------------------------------------------------------
+
+
+
+
+
+###### Table 2 and Supplementary Table 1
+
 vars_t2     <- c("abdominal_approach",
                  "opetime", "thoracictime", "bloodloss", "R", "anyg2", "anyg3",
                  "RLNP", "pneumonia", "leakage", "cholothorax", "reoperation", "death", "stay")
@@ -277,28 +290,12 @@ write.csv(tab2_robust, "Table2_Weighted_Robust_RD_MD_rev.csv", row.names = FALSE
 cat("\n=== Table 2 ===\n")
 print(tab2_robust, row.names = FALSE)
 
-# ------------------------------------------------------------------
-# 5. Primary endpoint: RLNP in the hinotori group vs prespecified threshold (40%)
-# ------------------------------------------------------------------
-h_rlnp  <- sum(df_clean$RLNP_num[df_clean$DH == "H"])
-h_n     <- sum(df_clean$DH == "H")
-bt      <- binom.test(h_rlnp, h_n)
-primary <- data.frame(
-  Events   = h_rlnp,
-  N        = h_n,
-  Rate_pct = round(100 * h_rlnp / h_n, 1),
-  CI95_low = round(100 * bt$conf.int[1], 1),   # exact (Clopper-Pearson)
-  CI95_up  = round(100 * bt$conf.int[2], 1),
-  Threshold_pct = 40
-)
-write.csv(primary, "Primary_Endpoint_hinotori_RLNP_rev.csv", row.names = FALSE)
-cat("\n=== Primary endpoint (hinotori RLNP) ===\n")
-print(primary)
 
-# ------------------------------------------------------------------
-# 6. Table 3 / Supplementary Table 2: Firth penalized logistic regression
-#    (profile penalized likelihood CIs and p-values, logistf defaults)
-# ------------------------------------------------------------------
+
+
+
+#####  Table 3 / Supplementary Table 2: Firth penalized logistic regression
+
 extract_logistf <- function(fit_obj) {
   data.frame(
     Variable  = names(fit_obj$coefficients),
